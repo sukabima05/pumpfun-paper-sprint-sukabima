@@ -28,6 +28,16 @@ The top 3 coins made 76% of the gains; without them the dev net PnL is
 the momentum filter catches and the trailing/partial-profit exits let
 run. On a single unseen 6-hour window the bot may catch none.
 
+## Stress test (kit's rebuilt copies of the dev window)
+
+`grade-local --stress 20` reruns the bot on 20 block-surrogate rebuilds
+of the dev window: median net PnL −0.39 SOL, p10 −0.73, p90 +0.03;
+17 of 20 copies lost money, and the dev score sits above all 20. The
+kit's own warnings apply: the dev score depends heavily on this
+window's particular coins. The surrogates break up the exact coin
+paths the winners came from, so they are a dependence measure, not a
+forecast — but they underline that the +0.576 headline is fragile.
+
 ## Per-6-hour robustness (dev window split into 4 consecutive quarters)
 
 Each quarter was run cold (fresh bot, positions flattened at the
