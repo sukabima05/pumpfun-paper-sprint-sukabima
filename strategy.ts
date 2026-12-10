@@ -16,8 +16,8 @@
 // capped per position and across the book, and every position carries a
 // hard stop, a trailing stop once it is meaningfully green, a flow-fade
 // exit, a creator-sell exit, a staleness exit and a time stop. A global
-// circuit breaker halves stakes after a 12% equity drawdown and stops new
-// main entries after 25%, so one bad hour cannot bankrupt the 10 SOL.
+// circuit breaker halves stakes after an 8% equity drawdown and stops new
+// main entries after 18%, so one bad hour cannot bankrupt the 10 SOL.
 //
 // Guardrail: the run needs round trips of at least 0.01 SOL on at least 20
 // coins. The bot counts its own completed round trips and, paced by block
@@ -43,10 +43,12 @@ export interface Params {
   launchMinBuyers: number; // distinct non-creator buyers so far
   launchMaxBuyers: number;
   launchMaxDevBuySol: number;
+  launchMinDevBuySol: number;
   launchMaxSellRatio: number; // sold-by-others / bought-by-others
   launchMaxRunup: number; // price / create price - 1 ceiling
   launchStakeSol: number;
   launchMaxHold: number;
+  launchMaxPositions: number; // concurrent launch-lane positions cap
   // ---- momentum lane ----
   momMinAge: number;
   momWindow: number; // slots
@@ -60,6 +62,7 @@ export interface Params {
   momMaxBuyerShare: number;
   momMinRealSol: number;
   momMaxRealSol: number;
+  momMinRqRise: number; // real SOL now vs window start, 0 = off
   momStakeSol: number;
   momMaxHold: number;
   // ---- shared sizing / exits ----
@@ -95,21 +98,23 @@ export const DEFAULT_PARAMS: Params = {
   launchMinAge: 1,
   launchMaxAge: 8,
   launchStopLoss: 0.14,
-  launchMinRealSol: 1.2,
+  launchMinRealSol: 4,
   launchMaxRealSol: 25,
-  launchMinBuyers: 2,
-  launchMaxBuyers: 12,
-  launchMaxDevBuySol: 2.0,
+  launchMinBuyers: 12,
+  launchMaxBuyers: 40,
+  launchMaxDevBuySol: 20,
+  launchMinDevBuySol: 4,
   launchMaxSellRatio: 0.35,
   launchMaxRunup: 2.5,
-  launchStakeSol: 0.06,
+  launchStakeSol: 0.05,
   launchMaxHold: 160,
+  launchMaxPositions: 1,
 
   momMinAge: 250,
-  momWindow: 40,
-  momMinNetSol: 1.4,
+  momWindow: 70,
+  momMinNetSol: 6,
   momMinBuys: 4,
-  momMinBuyers: 6,
+  momMinBuyers: 14,
   momMinUp: 0.06,
   momMaxUp: 0.9,
   momNearHigh: 0.96,
@@ -117,16 +122,17 @@ export const DEFAULT_PARAMS: Params = {
   momMaxBuyerShare: 0.55,
   momMinRealSol: 3,
   momMaxRealSol: 55,
-  momStakeSol: 0.14,
+  momMinRqRise: 1.15,
+  momStakeSol: 0.5,
   momMaxHold: 900,
 
-  maxPositionSol: 0.4,
-  addSol: 0.1,
+  maxPositionSol: 0.8,
+  addSol: 0.2,
   addIfUp: 0.08,
   maxAdds: 2,
   maxMainPositions: 4,
-  maxExposureSol: 1.4,
-  stopLoss: 0.16,
+  maxExposureSol: 2.5,
+  stopLoss: 0.2,
   takeProfit: 0,
   tp1: 0.6,
   tp1Part: 0.5,
@@ -135,13 +141,13 @@ export const DEFAULT_PARAMS: Params = {
   trail: 0.22,
   fadeWindow: 16,
   fadeNetSol: 0.9,
-  staleSlots: 90,
+  staleSlots: 40,
   cooldown: 200,
   maxEntriesPerCoin: 2,
   buySlipBps: 1200,
 
-  breakerHalveDd: 0.12,
-  breakerStopDd: 0.25,
+  breakerHalveDd: 0.08,
+  breakerStopDd: 0.18,
 
   targetCoins: 27,
   paceSecs: 21_600,
@@ -231,7 +237,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (c.created < 0 || now - c.created < p.launchMinAge || now - c.created > p.launchMaxAge) return false;
     if (c.devSold) return false;
     if (rqSol < p.launchMinRealSol || rqSol > p.launchMaxRealSol) return false;
-    if (c.devBuySol > p.launchMaxDevBuySol) return false;
+    if (c.devBuySol > p.launchMaxDevBuySol || c.devBuySol < p.launchMinDevBuySol) return false;
     if (c.buyers.size < p.launchMinBuyers || c.buyers.size > p.launchMaxBuyers) return false;
     if (c.boughtOthers > 0 && c.soldOthers > p.launchMaxSellRatio * c.boughtOthers) return false;
     if (c.createPrice > 0 && price / c.createPrice - 1 > p.launchMaxRunup) return false;
@@ -245,10 +251,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     const from = now - p.momWindow;
     const mid = now - p.momWindow / 2;
     let buySol = 0, sellSol = 0, buys = 0, netOld = 0, netNew = 0;
-    let startPrice = -1, high = 0, last = 0;
+    let startPrice = -1, high = 0, last = 0, rqStart = -1;
     const byUser = new Map<string, number>();
     for (const t of c.tape) {
-      if (t.slot <= from) { startPrice = t.price; continue; }
+      if (t.slot <= from) { startPrice = t.price; rqStart = t.rq; continue; }
       if (startPrice < 0) startPrice = t.price;
       const signed = t.buy ? t.sol : -t.sol;
       if (t.slot <= mid) netOld += signed; else netNew += signed;
@@ -266,6 +272,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (up < p.momMinUp || up > p.momMaxUp) return false;
     if (last < high * p.momNearHigh) return false;
     if (netNew <= 0 || netNew < p.momAccel * netOld) return false;
+    if (p.momMinRqRise > 0 && rqStart > 0 && rqSol < rqStart * p.momMinRqRise) return false;
     let top = 0;
     for (const v of byUser.values()) if (v > top) top = v;
     if (buySol > 0 && top > p.momMaxBuyerShare * buySol) return false;
@@ -439,7 +446,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (h === undefined) {
             if (slotsLeft <= 0 || mainLeft <= 0) continue;
             if (c.entries >= p.maxEntriesPerCoin || now - c.lastExitSlot < p.cooldown) continue;
-            if (launchSignal(c, now, rqSol, price)) { want = p.launchStakeSol * stakeScale; lane = 'launch'; }
+            let launchOpen = 0;
+            for (const hh of held.values()) if (hh.lane === 'launch') launchOpen++;
+            if (launchOpen < p.launchMaxPositions && launchSignal(c, now, rqSol, price)) { want = p.launchStakeSol * stakeScale; lane = 'launch'; }
             else if (momentumSignal(c, now, rqSol)) { want = p.momStakeSol * stakeScale; lane = 'mom'; }
             else continue;
           } else {
@@ -453,7 +462,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             want = Math.min(p.addSol * stakeScale, p.maxPositionSol - h.invested);
             lane = h.lane;
           }
-          const capSol = Number(state.maxBuyLamports(mint)) / SOL;
+          const capSol = (Number(state.maxBuyLamports(mint)) / SOL) * 0.995; // stay a hair under the 1% cap
           let amount = Math.min(capSol, want, p.maxExposureSol - exposure);
           if (amount > free - tx) amount = free - tx;
           if (amount < 0.01) continue;
